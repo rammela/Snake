@@ -1,0 +1,1059 @@
+// Snake League submission - final combined snake ("APEX").
+//
+// Foundation (HUNT, the strongest of the four in every matched test): for each of our moves
+// it tries every reply of the up-to-three enemies within six cells, resolving head-ons, body
+// hits and enemy collisions exactly, and scores the worst Voronoi territory any reply leaves
+// us, plus pressure on enemies whose own territory falls short of their length. Kills are
+// rewarded only when forced. Hard safety: no body moves, no head-on we would lose or tie, an
+// exact survival search when the room after a move looks too small.
+//
+// Added from TAIL: before an apple counts, walk the path, eat, and check - with the tail
+// standing still for five turns - that there is room for the longer body and the head can
+// still get back onto our own body by a route no enemy can cut. From BEAM: its lesson that a
+// stronger food drive is what lifts the peak (the apple is worth twice HUNT's value, safe now
+// that eating is checked); its danger-aware routing was tried and dropped - on matched seeds
+// it cut deaths but its effect on the peak was inconsistent (-9 on one field, +6 on another).
+// From MCTS nothing was kept: it was the weakest and slowest of the four in every test.
+//
+//   javac -d build Snake.java
+//   python -m snake.cli gauntlet "cmd:java -cp build Snake"
+//
+// Shared shell (the verified layer of the merged agent): wire parsing with teleport decoding,
+// the time-aware board (every body cell carries the move on which it frees: a tail leaves next
+// move, the cell before it the move after, stacked growth delays all of it), the clock started
+// at the first input line, a cheap fallback before any expensive work, JIT warm-up during the
+// untimed first move, respawn-aware memory (turn ~ observations + 5 per death), and the
+// stale-answer resync (an answer later than ~100 ms stays queued in the bridge and would be
+// read as the answer to the next state; if our head moved but not where we asked, one answer
+// is skipped).
+
+import java.io.*;
+import java.util.*;
+
+public class Snake {
+    static final int UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3;
+    static final int[] DX = { 0, 0, -1, 1 };
+    static final int[] DY = { -1, 1, 0, 0 };
+    static final int[] OPP = { DOWN, UP, RIGHT, LEFT };
+    static final int INF = 1 << 28;
+    static final int GROWTH = 5;
+    static final int MAX_TURNS = 2000;
+    static final int RESPAWN_GAP = 5;      // observations missed per death (measured)
+    static final long SOFT_NS = (long) (param("soft", Brain.SOFT_MS) * 1e6);
+    static final long HARD_NS = (long) (param("hard", Brain.HARD_MS) * 1e6);
+    static final long WARM_NS = (long) (param("warm", 350) * 1e6);
+
+    static int W, H, N;
+    /** NB[cell][dir]: the neighbouring cell, wrapping round the torus. */
+    static int[][] NB;
+
+    /** Set SNAKE_DEBUG=1 to write diagnostics to stderr (the .err file beside the game). */
+    static final boolean DEBUG = System.getenv("SNAKE_DEBUG") != null;
+
+    /** Tuning knob, overridable with -Dsnake.<key>=<value> when testing. */
+    static double param(String key, double fallback) {
+        String v = System.getProperty("snake." + key);
+        if (v == null)
+            return fallback;
+        try {
+            return Double.parseDouble(v);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    public static void main(String[] args) throws IOException {
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in), 1 << 16);
+        String initLine = in.readLine();
+        while (initLine != null && initLine.trim().isEmpty())
+            initLine = in.readLine();
+        if (initLine == null)
+            return;
+        String[] init = initLine.trim().split("\\s+");
+        int snakeCount = init.length > 0 ? intOr(init[0], 4) : 4;
+        W = init.length > 1 ? intOr(init[1], 35) : 35;
+        H = init.length > 2 ? intOr(init[2], 35) : 35;
+        N = W * H;
+        buildNeighbours();
+
+        Memory mem = new Memory();
+        Brain brain = new Brain(snakeCount);
+        boolean warmed = false;
+        String line;
+        while ((line = in.readLine()) != null) {
+            line = line.trim();
+            if (line.startsWith("Game Over"))
+                break;
+            if (line.isEmpty())
+                continue;
+            long t0 = System.nanoTime();          // the clock includes parsing
+            String meLine = in.readLine();
+            String[] snakes = new String[snakeCount];
+            for (int i = 0; i < snakeCount; i++)
+                snakes[i] = in.readLine();
+
+            int move;
+            Board board = null;
+            try {
+                String[] apple = line.split("\\s+");
+                board = new Board(Integer.parseInt(apple[0]), Integer.parseInt(apple[1]),
+                        Integer.parseInt(meLine.trim()), snakes);
+                mem.observe(board);
+                if (mem.answerIsStale(board)) {
+                    // The bridge already holds an answer of ours for this turn.
+                    mem.resyncs++;
+                    if (DEBUG)
+                        System.err.println("resync: skipping one answer");
+                    continue;
+                }
+                move = brain.decide(board, t0, mem);
+                Player me = board.snakes[board.me];
+                // A reverse is turned into "straight" by the bridge; never ask for one.
+                if (move < 0 || move > 3 || (me.onBoard() && move == OPP[me.heading]))
+                    move = mem.emergency(board);
+            } catch (Throwable problem) {
+                // Never crash: a crash is a missed move, and three in a row is a forfeit.
+                if (DEBUG)
+                    problem.printStackTrace();
+                move = mem.emergency(board);
+            }
+            try {
+                mem.answered(board, move);
+            } catch (Throwable ignored) {
+                mem.expectedHead = -1;
+            }
+            // The first answer is allowed a cold start (5 s): warm the JIT up before answering.
+            if (!warmed) {
+                warmed = true;
+                try {
+                    warmUp(board, snakeCount, t0);
+                } catch (Throwable ignored) {
+                    // Only ever costs us the warm-up.
+                }
+            }
+            System.out.println(move);
+            System.out.flush();
+            mem.noteLatency(System.nanoTime() - t0);
+        }
+        mem.report();
+    }
+
+    static int intOr(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (RuntimeException e) {
+            return fallback;
+        }
+    }
+
+    /** Think about the first board and crowded synthetic boards, with a throwaway brain. */
+    static void warmUp(Board first, int snakeCount, long t0) {
+        long stop = t0 + WARM_NS;
+        Board[] boards = synthetic(snakeCount);
+        Brain scratch = new Brain(snakeCount);
+        Memory sm = new Memory();
+        for (int i = 0; i < 400 && System.nanoTime() < stop; i++) {
+            Board b = (i % 3 == 0 && first != null) ? first : (boards.length > 0 ? boards[i % boards.length] : first);
+            if (b == null || !b.snakes[b.me].onBoard())
+                continue;
+            scratch.decide(b, System.nanoTime(), sm);
+        }
+    }
+
+    /** Valid crowded positions on a 35x35 board (none if the board is another size). */
+    static Board[] synthetic(int snakeCount) {
+        if (W != 35 || H != 35 || snakeCount != 4)
+            return new Board[0];
+        String a = "alive 30 0 15,15 15,5 25,5 25,14";
+        String b = "alive 32 1 16,16 16,25 5,25 5,14";
+        String c = "alive 25 0 17,14 17,7 24,7";
+        String d = "alive 9 0 2,1 2,0 2,0 2,34 2,32";
+        String e = "alive 12 0 1,3 0,3 0,3 34,3 30,3";
+        String longMe = "alive 391 0 34,16 34,11 34,10 0,10 0,9 34,9 34,8 0,8 0,7 34,7 34,6 0,6 0,5 34,5 34,4 0,4 0,3 34,3 34,2 0,2 0,1 34,1 34,0 0,0";
+        String[][] specs = {
+            {"18 16", "0", a, b, c, d},
+            {"18 16", "1", a, b, c, d},
+            {"14 16", "2", a, b, c, "dead 5 0 1,1 1,5"},
+            {"3 0", "3", a, b, c, e},
+            {"33 17", "0", longMe, "alive 150 0 34,19 34,33", "alive 400 0 31,16 10,16", "alive 150 0 1,16 1,33"},
+        };
+        Board[] out = new Board[specs.length];
+        for (int i = 0; i < specs.length; i++) {
+            String[] sp = specs[i];
+            String[] ap = sp[0].split(" ");
+            out[i] = new Board(Integer.parseInt(ap[0]), Integer.parseInt(ap[1]), Integer.parseInt(sp[1]),
+                    new String[] {sp[2], sp[3], sp[4], sp[5]});
+        }
+        return out;
+    }
+
+    static void buildNeighbours() {
+        NB = new int[N][4];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                for (int d = 0; d < 4; d++)
+                    NB[y * W + x][d] = Math.floorMod(y + DY[d], H) * W + Math.floorMod(x + DX[d], W);
+    }
+
+    static int wrapDistance(int a, int b) {
+        int dx = Math.abs(a % W - b % W);
+        int dy = Math.abs(a / W - b / W);
+        return Math.min(dx, W - dx) + Math.min(dy, H - dy);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The board
+    // ------------------------------------------------------------------------------------------
+
+    /** One snake as the wire describes it, with the chain expanded. */
+    static final class Player {
+        boolean alive;
+        int length;
+        int kills;
+        int[] cells = new int[0]; // every occupied cell, head first, no repeats
+        int debt;                 // growth still stacked on the tail
+        int heading = UP;
+
+        int head() {
+            return cells[0];
+        }
+
+        boolean onBoard() {
+            return alive && cells.length > 0;
+        }
+    }
+
+    static final class Board {
+        final int apple;
+        final int me;
+        final Player[] snakes;
+        /** The move on which each cell can next be entered (0 = empty, 1 = a tail that leaves now). */
+        final int[] freeAt = new int[N];
+        /** Which snake occupies each cell, or -1. */
+        final int[] owner = new int[N];
+
+        Board(int appleX, int appleY, int me, String[] lines) {
+            boolean onBoard = appleX >= 0 && appleY >= 0 && appleX < W && appleY < H;
+            this.apple = onBoard ? appleY * W + appleX : -1;
+            this.me = me;
+            this.snakes = new Player[lines.length];
+            Arrays.fill(owner, -1);
+            for (int i = 0; i < lines.length; i++) {
+                Player s = parseSnake(lines[i]);
+                snakes[i] = s;
+                if (!s.onBoard())
+                    continue;
+                int n = s.cells.length;
+                for (int k = 0; k < n; k++) {
+                    int c = s.cells[k];
+                    int f = s.debt + (n - k);
+                    if (f > freeAt[c]) {
+                        freeAt[c] = f;
+                        owner[c] = i;
+                    }
+                }
+            }
+            if (me < 0 || me >= lines.length)
+                throw new IllegalArgumentException("bad index " + me);
+        }
+    }
+
+    /** "alive 26 2 10,12 15,12 15,7" -> a Player. Dead snakes get no cells. */
+    static Player parseSnake(String line) {
+        Player s = new Player();
+        if (line == null)
+            return s;
+        String[] f = line.trim().split("\\s+");
+        if (f.length < 3)
+            return s;
+        s.alive = f[0].equals("alive");
+        s.length = Integer.parseInt(f[1]);
+        s.kills = Integer.parseInt(f[2]);
+        if (!s.alive)
+            return s;
+        int m = f.length - 3;
+        int[] px = new int[m];
+        int[] py = new int[m];
+        for (int i = 0; i < m; i++) {
+            String t = f[3 + i];
+            int comma = t.indexOf(',');
+            px[i] = Math.floorMod(Integer.parseInt(t.substring(0, comma)), W);
+            py[i] = Math.floorMod(Integer.parseInt(t.substring(comma + 1)), H);
+        }
+        s.cells = expandChain(px, py, m);
+        s.debt = Math.max(0, s.length - s.cells.length);
+        s.heading = heading(s.cells);
+        return s;
+    }
+
+    /**
+     * Corners to cells. Runs between listed points are straight and never cross an edge; a point
+     * listed twice in a row means the body left the board there and came back on at the next
+     * point listed.
+     */
+    static int[] expandChain(int[] px, int[] py, int m) {
+        if (m == 0)
+            return new int[0];
+        int[] buf = new int[N];
+        int count = 0;
+        int x = px[0], y = py[0];
+        buf[count++] = y * W + x;
+        int i = 1;
+        while (i < m && count < N) {
+            if (px[i] == x && py[i] == y) {
+                i++;
+                if (i < m) {
+                    x = px[i];
+                    y = py[i];
+                    buf[count++] = y * W + x;
+                    i++;
+                }
+                continue;
+            }
+            int dx = Integer.signum(px[i] - x);
+            int dy = Integer.signum(py[i] - y);
+            while ((x != px[i] || y != py[i]) && count < N) {
+                if (x != px[i])
+                    x += dx;
+                else
+                    y += dy;
+                buf[count++] = y * W + x;
+            }
+            i++;
+        }
+        return Arrays.copyOf(buf, count);
+    }
+
+    /** The way a snake is facing. A snake folded onto one cell faces up (as the bridge assumes). */
+    static int heading(int[] cells) {
+        if (cells.length < 2)
+            return UP;
+        for (int d = 0; d < 4; d++)
+            if (NB[cells[1]][d] == cells[0])
+                return d;
+        return UP;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Memory across observations
+    // ------------------------------------------------------------------------------------------
+
+    static final class Memory {
+        int obs = 0, deaths = 0, peak = 0, seenLen = -1, seenHead = -1, resyncs = 0, turnEst = 0;
+        int lastHead = -1, expectedHead = -1, lastMove = UP;
+        long[] lat = new long[4096];
+        int latN = 0;
+
+        /** A death shows as a shorter body or a head not next to where it was. */
+        void observe(Board b) {
+            Player me = b.snakes[b.me];
+            if (!me.onBoard())
+                return;
+            int h = me.head();
+            if (seenHead >= 0) {
+                boolean adjacent = false;
+                for (int d = 0; d < 4; d++)
+                    if (NB[seenHead][d] == h)
+                        adjacent = true;
+                if (me.length < seenLen || !adjacent) {
+                    deaths++;
+                    expectedHead = -1;
+                    lastHead = -1;
+                }
+            }
+            turnEst = obs + deaths * RESPAWN_GAP;
+            peak = Math.max(peak, me.length);
+            seenHead = h;
+            seenLen = me.length;
+            obs++;
+        }
+
+        int remaining() {
+            return Math.max(1, MAX_TURNS - turnEst);
+        }
+
+        /** Our head stepped from where it was, but not where we asked: a stale answer is queued. */
+        boolean answerIsStale(Board b) {
+            Player me = b.snakes[b.me];
+            if (expectedHead < 0 || !me.onBoard() || me.cells.length < 2)
+                return false;
+            boolean stale = me.cells[1] == lastHead && me.head() != expectedHead;
+            if (stale)
+                expectedHead = -1;
+            return stale;
+        }
+
+        void answered(Board b, int move) {
+            Player me = b == null ? null : b.snakes[b.me];
+            if (me == null || !me.onBoard()) {
+                expectedHead = -1;
+                return;
+            }
+            lastHead = me.head();
+            expectedHead = NB[lastHead][move];
+            lastMove = move;
+        }
+
+        /** Any absolute move that is not certain death this turn. */
+        int emergency(Board b) {
+            try {
+                Player me = b.snakes[b.me];
+                int rev = OPP[me.heading];
+                for (int d = 0; d < 4; d++)
+                    if (d != rev && b.freeAt[NB[me.head()][d]] <= 1)
+                        return d;
+                return me.heading;
+            } catch (Throwable t) {
+                return lastMove;
+            }
+        }
+
+        void noteLatency(long ns) {
+            if (latN == lat.length)
+                lat = Arrays.copyOf(lat, lat.length * 2);
+            lat[latN++] = ns;
+        }
+
+        /** One line to stderr at the end of the game: response times measured in-process. */
+        void report() {
+            if (latN == 0)
+                return;
+            long[] a = Arrays.copyOf(lat, latN);
+            long first = a[0];
+            Arrays.sort(a);
+            int over20 = 0, over40 = 0;
+            double sum = 0;
+            for (long v : a) {
+                sum += v;
+                if (v > 20_000_000L) over20++;
+                if (v > 40_000_000L) over40++;
+            }
+            System.err.printf(Locale.ROOT,
+                    "latency(in-process, incl. parsing) moves=%d first=%.1fms mean=%.3fms p50=%.3fms p99=%.3fms p99.9=%.3fms max=%.3fms >20ms=%d >40ms=%d | obs=%d deaths=%d peak=%d resyncs=%d%n",
+                    latN, first / 1e6, sum / latN / 1e6, a[latN / 2] / 1e6, a[Math.min(latN - 1, (int) (latN * 0.99))] / 1e6,
+                    a[Math.min(latN - 1, (int) (latN * 0.999))] / 1e6, a[latN - 1] / 1e6, over20, over40, obs, deaths, peak, resyncs);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Shared search tools (one instance per brain; all scratch space allocated once)
+    // ------------------------------------------------------------------------------------------
+
+    static final class Tools {
+        final int[] dist = new int[N], parent = new int[N], queue = new int[N];
+        final int[] base = new int[N];     // freeAt, pessimistic about enemies that may eat first
+        final int[] threat = new int[N];   // longest enemy (>= us) that can step here next move
+        final int[] prey = new int[N];     // shorter enemies that can step here next move
+        final int[] vOwner = new int[N], vDist = new int[N], vBest = new int[N];
+        final int[] mark = new int[N];
+        int stamp = 1;
+        int[] terrOf = new int[8];
+        final int[] srcCell = new int[16], srcOwner = new int[16], srcTime = new int[16], lenOf = new int[16];
+        int nSrc;
+        long deadline;
+        int dfsNodes, dfsBudget, dfsTarget;
+
+        boolean late() {
+            return System.nanoTime() > deadline;
+        }
+
+        int nextStamp() {
+            if (++stamp == Integer.MAX_VALUE) {
+                Arrays.fill(mark, 0);
+                stamp = 1;
+            }
+            return stamp;
+        }
+
+        /** Time-aware BFS: a cell can be entered at time t only if free[c] <= t. Returns count. */
+        int bfs(int[] free, int start, int startTime) {
+            Arrays.fill(dist, INF);
+            int qh = 0, qt = 0;
+            dist[start] = startTime;
+            parent[start] = -1;
+            queue[qt++] = start;
+            while (qh < qt) {
+                int x = queue[qh++];
+                int t = dist[x] + 1;
+                int[] nb = NB[x];
+                for (int d = 0; d < 4; d++) {
+                    int y = nb[d];
+                    if (dist[y] != INF || free[y] > t)
+                        continue;
+                    dist[y] = t;
+                    parent[y] = x;
+                    queue[qt++] = y;
+                }
+            }
+            return qt;
+        }
+
+        /** freeAt, but an enemy that could reach the apple before a cell frees keeps it 5 longer. */
+        void buildBase(Board b) {
+            Arrays.fill(base, 0);
+            for (int i = 0; i < b.snakes.length; i++) {
+                Player s = b.snakes[i];
+                if (!s.onBoard())
+                    continue;
+                int n = s.cells.length;
+                int eatBy = (i != b.me && b.apple >= 0) ? wrapDistance(s.head(), b.apple) : INF;
+                for (int k = 0; k < n; k++) {
+                    int f = s.debt + (n - k);
+                    if (f > eatBy && f > 1)
+                        f += GROWTH;
+                    int c = s.cells[k];
+                    if (f > base[c])
+                        base[c] = f;
+                }
+            }
+        }
+
+        void markThreats(Board b, int myLen) {
+            Arrays.fill(threat, 0);
+            Arrays.fill(prey, 0);
+            for (int e = 0; e < b.snakes.length; e++) {
+                Player s = b.snakes[e];
+                if (e == b.me || !s.onBoard())
+                    continue;
+                for (int d = 0; d < 4; d++) {
+                    if (s.cells.length >= 2 && d == OPP[s.heading])
+                        continue;
+                    int c = NB[s.head()][d];
+                    if (b.freeAt[c] > 1)
+                        continue;
+                    if (s.length >= myLen)
+                        threat[c] = Math.max(threat[c], s.length);
+                    else
+                        prey[c]++;
+                }
+            }
+        }
+
+        /** Our body one move on, into `out` (from `src`): head at c, tail popped unless stacked. */
+        void moveBody(int[] out, int[] src, Player me, int c, boolean eats) {
+            int n = me.cells.length;
+            int g = me.debt;
+            int keep = g > 0 ? n : n - 1;
+            int newDebt = (g > 0 ? g - 1 : 0) + (eats ? GROWTH : 0);
+            int newN = keep + 1;
+            System.arraycopy(src, 0, out, 0, N);
+            for (int k = 0; k < n; k++)
+                out[me.cells[k]] = 0;
+            for (int k = keep - 1; k >= 0; k--)
+                out[me.cells[k]] = 1 + newDebt + newN - (k + 1);
+            out[c] = 1 + newDebt + newN;
+        }
+
+        void addSource(int cell, int owner, int time, int len) {
+            srcCell[nSrc] = cell;
+            srcOwner[nSrc] = owner;
+            srcTime[nSrc] = time;
+            lenOf[owner] = len;
+            nSrc++;
+        }
+
+        /**
+         * Multi-source Voronoi flood over the sources added since the last call: each spreads
+         * from its start time; a cell goes to whoever arrives first, the longer on a tie, nobody
+         * on an exact tie. Fills terrOf; returns the count of `me`, or 0 if someone reached our
+         * start cell before we did.
+         */
+        int flood(int[] free, int me, int snakeCount) {
+            Arrays.fill(vDist, INF);
+            if (terrOf.length < snakeCount)
+                terrOf = new int[snakeCount];
+            Arrays.fill(terrOf, 0);
+            int sources = nSrc;
+            nSrc = 0;
+            int qh = 0, qt = 0, mine = 0, placed = 0;
+            for (int t = 0;; t++) {
+                for (int i = 0; i < sources; i++) {
+                    if (srcTime[i] != t)
+                        continue;
+                    placed++;
+                    if (srcOwner[i] == me && vDist[srcCell[i]] < t)
+                        return 0;
+                    qt = claim(srcCell[i], srcOwner[i], t, lenOf[srcOwner[i]], qt);
+                }
+                if (qh == qt) {
+                    if (placed >= sources)
+                        break;
+                    int next = INF;
+                    for (int i = 0; i < sources; i++)
+                        if (srcTime[i] > t && srcTime[i] < next)
+                            next = srcTime[i];
+                    t = next - 1;
+                    continue;
+                }
+                int layerEnd = qt;
+                int nt = t + 1;
+                while (qh < layerEnd) {
+                    int x = queue[qh++];
+                    int o = vOwner[x];
+                    if (o < 0)
+                        continue;
+                    terrOf[o]++;
+                    if (o == me)
+                        mine++;
+                    int len = lenOf[o];
+                    int[] nb = NB[x];
+                    for (int d = 0; d < 4; d++) {
+                        int y = nb[d];
+                        if (free[y] > nt)
+                            continue;
+                        if (vDist[y] == INF) {
+                            vDist[y] = nt;
+                            vOwner[y] = o;
+                            vBest[y] = len;
+                            queue[qt++] = y;
+                        } else if (vDist[y] == nt && vOwner[y] != o) {
+                            if (len > vBest[y]) {
+                                vOwner[y] = o;
+                                vBest[y] = len;
+                            } else if (len == vBest[y]) {
+                                vOwner[y] = -2;
+                            }
+                        }
+                    }
+                }
+            }
+            return mine;
+        }
+
+        int claim(int cell, int owner, int t, int len, int qt) {
+            if (vDist[cell] == INF) {
+                vDist[cell] = t;
+                vOwner[cell] = owner;
+                vBest[cell] = len;
+                queue[qt++] = cell;
+            } else if (vDist[cell] == t && vOwner[cell] != owner) {
+                if (len > vBest[cell]) {
+                    vOwner[cell] = owner;
+                    vBest[cell] = len;
+                } else if (len == vBest[cell]) {
+                    vOwner[cell] = -2;
+                }
+            }
+            return qt;
+        }
+
+        /**
+         * How many moves we can keep going from `start` (entered at t0), up to `target`, by an
+         * exact depth-first search over our own body: a cell entered at t stays ours until
+         * t + length. Bounded by `budget` nodes (a twentieth once late). `free` is restored.
+         */
+        int surviveDepth(int[] free, int start, int t0, int length, int target, int budget) {
+            dfsNodes = 0;
+            dfsBudget = late() ? Math.max(50, budget / 20) : budget;
+            dfsTarget = t0 + target;
+            return dfs(free, start, t0, length) - t0;
+        }
+
+        int dfs(int[] free, int x, int t, int length) {
+            dfsNodes++;
+            if (t >= dfsTarget || dfsNodes > dfsBudget)
+                return t;
+            int best = t;
+            int[] nb = NB[x];
+            for (int d = 0; d < 4; d++) {
+                int y = nb[d];
+                if (free[y] > t + 1)
+                    continue;
+                int old = free[y];
+                free[y] = t + 1 + length;
+                int r = dfs(free, y, t + 1, length);
+                free[y] = old;
+                if (r > best)
+                    best = r;
+                if (best >= dfsTarget || dfsNodes > dfsBudget)
+                    break;
+            }
+            return best;
+        }
+
+        /** Cheap fallback: not a body, not a head-on we could lose, most time-aware room. */
+        int fallback(Board b) {
+            Player me = b.snakes[b.me];
+            int head = me.head(), best = me.heading;
+            double bestV = Double.NEGATIVE_INFINITY;
+            for (int d = 0; d < 4; d++) {
+                if (d == OPP[me.heading])
+                    continue;
+                int c = NB[head][d];
+                double v = b.freeAt[c] > 1 ? -1e12 : bfs(b.freeAt, c, 1) - (threat[c] >= me.length ? 1e6 : 0);
+                if (v > bestV) {
+                    bestV = v;
+                    best = d;
+                }
+            }
+            return best;
+        }
+    }
+
+    // ==========================================================================================
+    // Brain: aggressive territory hunter
+    // ==========================================================================================
+
+    static final class Brain {
+        static final double SOFT_MS = 12, HARD_MS = 20;
+        static final int NEAR_R = (int) param("hnear", 6);
+        static final double W_TERR = param("hterr", 3);
+        static final double W_PRESS = param("hpress", 25);
+        static final double W_KILL = param("hkill", 600);
+        // 700 in HUNT. Raised after BEAM showed that a stronger food drive is what lifts the peak:
+        // with the eat-safety check below, 1400 raised the mean peak on matched seeds.
+        static final double W_APPLE = param("happle", 1400);
+        static final double W_PREY = param("hprey", 300);
+        static final boolean EAT_SAFE = param("fe", 1) > 0;      // TAIL's walk-the-path check
+
+        final int S;
+        final Tools T = new Tools();
+        final int[] sim = new int[N], leaf = new int[N];
+        final int[] near = new int[3];
+        final int[][] rep = new int[3][4];
+        final boolean[][] repDead = new boolean[3][4];
+        final int[] repN = new int[3];
+        final int[] choice = new int[3], nhd = new int[3];
+        final boolean[] edies = new boolean[3], aliveSome = new boolean[3];
+        final int[] bestTerr = new int[3];
+        int nNear;
+        final int[] enemyAt = new int[N], biggerAt = new int[N];
+        final int[] post = new int[N], path = new int[N], seq = new int[2 * N + 8];
+
+        Brain(int snakeCount) {
+            S = snakeCount;
+        }
+
+        int decide(Board b, long t0, Memory mem) {
+            T.deadline = t0 + SOFT_NS;
+            long hard = t0 + HARD_NS;
+            Player me = b.snakes[b.me];
+            int head = me.head(), myLen = me.length;
+            T.buildBase(b);
+            T.markThreats(b, myLen);
+            int fallback = T.fallback(b);
+
+            int minE = INF, minELen = 0;
+            Arrays.fill(enemyAt, INF);
+            Arrays.fill(biggerAt, INF);
+            for (int e = 0; e < S; e++) {
+                Player s = b.snakes[e];
+                if (e == b.me || !s.onBoard())
+                    continue;
+                T.bfs(T.base, s.head(), 0);
+                boolean bigger = s.length >= myLen;
+                for (int x = 0; x < N; x++) {
+                    int v = T.dist[x];
+                    if (v < enemyAt[x]) enemyAt[x] = v;
+                    if (bigger && v < biggerAt[x]) biggerAt[x] = v;
+                }
+                if (b.apple < 0)
+                    continue;
+                int d = T.dist[b.apple];
+                if (d < minE) { minE = d; minELen = s.length; }
+                else if (d == minE) minELen = Math.max(minELen, s.length);
+            }
+
+            // The nearest enemies (at most three) get to answer each of our moves.
+            nNear = 0;
+            for (int e = 0; e < S; e++) {
+                Player s = b.snakes[e];
+                if (e == b.me || !s.onBoard() || wrapDistance(s.head(), head) > NEAR_R)
+                    continue;
+                if (nNear < 3)
+                    near[nNear++] = e;
+                else {
+                    int far = 0;
+                    for (int j = 1; j < 3; j++)
+                        if (wrapDistance(b.snakes[near[j]].head(), head) > wrapDistance(b.snakes[near[far]].head(), head))
+                            far = j;
+                    if (wrapDistance(s.head(), head) < wrapDistance(b.snakes[near[far]].head(), head))
+                        near[far] = e;
+                }
+            }
+            for (int j = 0; j < nNear; j++)
+                buildReplies(b, j);
+
+            int bestDir = fallback;
+            double bestScore = Double.NEGATIVE_INFINITY;
+            for (int d = 0; d < 4; d++) {
+                if (d == OPP[me.heading])
+                    continue;
+                int c = NB[head][d];
+                if (b.freeAt[c] > 1)
+                    continue;
+                if (System.nanoTime() > hard && bestScore > Double.NEGATIVE_INFINITY)
+                    break;
+                double score = evaluate(b, me, c, minE, minELen, mem);
+                if (d == me.heading)
+                    score += 1;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestDir = d;
+                }
+            }
+            if (DEBUG)
+                System.err.printf(Locale.ROOT, "t%d choose %d score=%.0f near=%d%n", mem.turnEst, bestDir, bestScore, nNear);
+            return bestDir;
+        }
+
+        void buildReplies(Board b, int j) {
+            Player s = b.snakes[near[j]];
+            int n = 0;
+            boolean any = false;
+            for (int d = 0; d < 4; d++) {
+                if (s.cells.length >= 2 && d == OPP[s.heading])
+                    continue;
+                int m = NB[s.head()][d];
+                boolean dead = b.freeAt[m] > 1;
+                rep[j][n] = m;
+                repDead[j][n] = dead;
+                n++;
+                if (!dead)
+                    any = true;
+            }
+            if (any) {
+                int k = 0;
+                for (int i = 0; i < n; i++)
+                    if (!repDead[j][i]) {
+                        rep[j][k] = rep[j][i];
+                        repDead[j][k] = false;
+                        k++;
+                    }
+                n = k;
+            } else if (n > 1) {
+                n = 1;                       // every move kills it; one represents them all
+            }
+            repN[j] = n;
+        }
+
+        double evaluate(Board b, Player me, int c, int minE, int minELen, Memory mem) {
+            int myLen = me.length;
+            boolean eats = c == b.apple;
+            int newLen = myLen + (eats ? GROWTH : 0);
+            T.moveBody(sim, T.base, me, c, eats);
+
+            int reach = T.bfs(sim, c, 1);
+            int dApple = b.apple >= 0 ? T.dist[b.apple] : INF;
+            int pathLen = dApple < INF && !eats ? tracePath(b.apple, c) : 0;
+            int need = Math.min(newLen + 4, mem.remaining());
+            int survive = INF;
+            if (reach < newLen + 4)
+                survive = T.surviveDepth(sim, c, 1, newLen, need, 20000);
+
+            double score = 0;
+            if (survive < need)
+                score -= 8e6 - 1e5 * Math.min(survive, 60);
+            if (T.threat[c] > myLen)
+                score -= 5e6;
+            else if (T.threat[c] == myLen)
+                score -= 4e6;
+            score += W_PREY * T.prey[c];
+
+            // ---- every combination of the near enemies' replies -------------------------------
+            int total = 1;
+            for (int j = 0; j < nNear; j++)
+                total *= repN[j];
+            int ourWorst = INF;
+            boolean weCanDie = false;
+            for (int j = 0; j < nNear; j++) {
+                bestTerr[j] = -1;
+                aliveSome[j] = false;
+            }
+            for (int r = 0; r < total; r++) {
+                if ((r & 3) == 3 && T.late())
+                    break;
+                int rr = r;
+                for (int j = 0; j < nNear; j++) {
+                    choice[j] = rr % repN[j];
+                    rr /= repN[j];
+                    nhd[j] = rep[j][choice[j]];
+                    edies[j] = repDead[j][choice[j]];
+                }
+                boolean meDead = false;
+                for (int j = 0; j < nNear; j++) {
+                    int e = near[j];
+                    int el = b.snakes[e].length;
+                    if (nhd[j] == c) {
+                        if (el >= myLen) meDead = true;
+                        if (el <= myLen) edies[j] = true;
+                    }
+                    for (int k = j + 1; k < nNear; k++) {
+                        if (nhd[k] != nhd[j])
+                            continue;
+                        int kl = b.snakes[near[k]].length;
+                        if (el <= kl) edies[j] = true;
+                        if (kl <= el) edies[k] = true;
+                    }
+                }
+                if (meDead) {
+                    weCanDie = true;
+                    continue;
+                }
+                System.arraycopy(sim, 0, leaf, 0, N);
+                for (int j = 0; j < nNear; j++) {
+                    Player s = b.snakes[near[j]];
+                    if (edies[j]) {
+                        for (int x : s.cells)
+                            leaf[x] = 0;          // a dead snake's body leaves the board
+                    } else {
+                        leaf[nhd[j]] = 1 + s.length;
+                    }
+                }
+                T.nSrc = 0;
+                for (int e = 0; e < S; e++) {
+                    Player s = b.snakes[e];
+                    if (e == b.me || !s.onBoard() || isNear(e))
+                        continue;
+                    T.addSource(s.head(), e, 0, s.length);
+                }
+                for (int j = 0; j < nNear; j++)
+                    if (!edies[j])
+                        T.addSource(nhd[j], near[j], 1, b.snakes[near[j]].length);
+                T.addSource(c, b.me, 1, newLen);
+                int terr = T.flood(leaf, b.me, S);
+                if (terr < ourWorst)
+                    ourWorst = terr;
+                for (int j = 0; j < nNear; j++) {
+                    if (edies[j])
+                        continue;
+                    aliveSome[j] = true;
+                    int te = T.terrOf[near[j]];
+                    if (te > bestTerr[j])
+                        bestTerr[j] = te;
+                }
+            }
+            if (ourWorst == INF) {
+                // No reply evaluated (all lose us the head-on, or out of time): plain territory.
+                T.nSrc = 0;
+                for (int e = 0; e < S; e++)
+                    if (e != b.me && b.snakes[e].onBoard())
+                        T.addSource(b.snakes[e].head(), e, 0, b.snakes[e].length);
+                T.addSource(c, b.me, 1, newLen);
+                ourWorst = T.flood(sim, b.me, S);
+            }
+            if (weCanDie)
+                score -= 1e6;
+
+            score += W_TERR * Math.min(ourWorst, 400);
+            int wanted = Math.min(newLen + 5, mem.remaining() + 5);
+            if (ourWorst < wanted)
+                score -= 2000.0 * (wanted - ourWorst);
+            for (int j = 0; j < nNear; j++) {
+                int el = b.snakes[near[j]].length;
+                if (!aliveSome[j]) {
+                    score += W_KILL * (1 + el / 20.0);          // forced: every reply dies
+                    continue;
+                }
+                int shortfall = Math.max(0, el + 5 - bestTerr[j]);
+                score += W_PRESS * (20 + el) * shortfall / (double) (el + 5);
+            }
+
+            // ---- apples: contested hard -------------------------------------------------------
+            if (dApple < INF) {
+                boolean first = dApple < minE || (dApple == minE && myLen > minELen);
+                boolean intercept = !first && dApple <= minE + 1 && minELen < myLen;
+                if (EAT_SAFE && !eats && (first || intercept)
+                        && (pathLen == 0 || !eatingIsSafe(b, me, dApple, pathLen))) {
+                    first = false;                        // a reward with a trap behind it
+                    intercept = false;
+                }
+                if (eats)
+                    score += W_APPLE + 200;
+                else if (first)
+                    score += W_APPLE - 15.0 * dApple;
+                else if (intercept)
+                    score += 0.5 * W_APPLE - 15.0 * dApple;
+                else
+                    score -= 2.0 * dApple;
+            }
+            return score;
+        }
+
+        /** The BFS path from c to the apple into `path` (apple first); returns its length. */
+        int tracePath(int apple, int c) {
+            int len = 0;
+            for (int x = apple; x != -1 && len < N; x = T.parent[x])
+                path[len++] = x;
+            return len > 0 && path[len - 1] == c ? len : 0;
+        }
+
+        /**
+         * Walk the path, eat on move k, and check - with the tail standing still for five turns -
+         * that there is room for the longer body and the head can still get back onto our own body
+         * by a route no enemy can cut.
+         */
+        boolean eatingIsSafe(Board b, Player me, int k, int len) {
+            int n = me.cells.length, g = me.debt;
+            int uniq = n + Math.min(g, k);
+            int debt = Math.max(0, g - k) + GROWTH;
+            int total = 0;
+            for (int i = 0; i < len; i++)
+                seq[total++] = path[i];
+            for (int i = 0; i < n; i++)
+                seq[total++] = me.cells[i];
+            uniq = Math.min(uniq, total);
+            System.arraycopy(T.base, 0, post, 0, N);
+            for (int i = 0; i < n; i++)
+                post[me.cells[i]] = 0;
+            for (int i = uniq - 1; i >= 0; i--)
+                post[seq[i]] = k + debt + (uniq - i);
+            int reach = T.bfs(post, b.apple, k);
+            if (reach < Math.min(me.length + GROWTH + 4, 300))
+                return false;
+            int safeReach = safeBfs(post, b.apple, k);
+            return ownReachable(post, seq, 1, uniq, b.apple, safeReach);
+        }
+
+        /** After a BFS on `free`: can the head get onto one of cells[from..to) once it frees? */
+        boolean ownReachable(int[] free, int[] cells, int from, int to, int skip, int reach) {
+            int slack = (int) (0.8 * reach);
+            for (int k = to - 1; k >= from; k--) {
+                int x = cells[k];
+                if (x == skip)
+                    continue;
+                if (T.dist[x] < INF)
+                    return true;
+                for (int d = 0; d < 4; d++) {
+                    int v = NB[x][d];
+                    if (T.dist[v] < INF && free[x] <= T.dist[v] + 1 + slack)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /** Time-aware BFS that never enters a cell an enemy head could reach first, or at the same
+         *  time while at least as long as us. Fills T.dist / T.parent; returns the count. */
+        int safeBfs(int[] free, int start, int startTime) {
+            int[] dist = T.dist, queue = T.queue;
+            Arrays.fill(dist, INF);
+            int qh = 0, qt = 0;
+            dist[start] = startTime;
+            T.parent[start] = -1;
+            queue[qt++] = start;
+            while (qh < qt) {
+                int x = queue[qh++];
+                int t = dist[x] + 1;
+                int[] nb = NB[x];
+                for (int d = 0; d < 4; d++) {
+                    int y = nb[d];
+                    if (dist[y] != INF || free[y] > t || enemyAt[y] < t || biggerAt[y] <= t)
+                        continue;
+                    dist[y] = t;
+                    T.parent[y] = x;
+                    queue[qt++] = y;
+                }
+            }
+            return qt;
+        }
+
+        boolean isNear(int e) {
+            for (int j = 0; j < nNear; j++)
+                if (near[j] == e)
+                    return true;
+            return false;
+        }
+    }
+
+}
